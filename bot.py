@@ -1,284 +1,211 @@
 import asyncio
+import gc
 import html
 import logging
 import os
 import re
-from typing import List, Tuple
+from typing import Any, Dict, List, Tuple
 
-from aiogram import Bot, Dispatcher, types
-from aiogram.client.default import DefaultBotProperties
-from aiogram.enums import MessageEntityType, ParseMode
-from aiogram.exceptions import TelegramBadRequest
-from aiogram.filters import Command, CommandStart
+import aiohttp
 
-# ---------- تنظیمات لاگ ----------
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s | %(levelname)s | %(name)s | %(message)s",
-)
-logger = logging.getLogger("EmojiBot")
+logging.basicConfig(level=logging.WARNING, format="%(asctime)s | %(levelname)s | %(message)s")
 
-# ---------- خواندن توکن ----------
 TOKEN = os.getenv("BOT_TOKEN", "").strip()
 if not TOKEN:
-    raise RuntimeError("BOT_TOKEN در Environment Variables تنظیم نشده است!")
+    raise RuntimeError("BOT_TOKEN تنظیم نشده است!")
 
-# اگر خواستی روزی با اکانت پریمیوم تگ <tg-emoji> بفرستد، مقدار این متغیر را true کن
+API = f"https://api.telegram.org/bot{TOKEN}"
 USE_TG_EMOJI = os.getenv("USE_TG_EMOJI", "false").lower() == "true"
-
-# بدون ParseMode پیش‌فرض تا خطای HTML رخ ندهد
-bot = Bot(
-    token=TOKEN,
-    default=DefaultBotProperties(parse_mode=None),
-)
-dp = Dispatcher()
-
-# ---------- الگوی لینک پک ایموجی ----------
-PACK_LINK_RE = re.compile(
-    r"(?:https?://)?(?:t\.me|telegram\.me)/addemoji/([A-Za-z0-9_+%-]+)"
-)
+PACK_LINK_RE = re.compile(r"(?:https?://)?(?:t\.me|telegram\.me)/addemoji/([A-Za-z0-9_+%-]+)")
 
 
 def utf16_slice(text: str, offset: int, length: int) -> str:
-    """برش دقیق متن بر اساس UTF-16 (استاندارد آفست تلگرام)"""
     try:
         raw = text.encode("utf-16-le")
-        start = offset * 2
-        end = (offset + length) * 2
-        res = raw[start:end].decode("utf-16-le", errors="ignore").strip()
+        res = raw[offset * 2:(offset + length) * 2].decode("utf-16-le", errors="ignore").strip()
         return res or "✨"
     except Exception:
         return "✨"
 
 
-def chunk_items(items: List[str], max_lines: int = 35, max_chars: int = 3500) -> List[List[str]]:
-    """تقسیم لیست به بخش‌های کوچک برای فرستادن در چند پیام"""
-    chunks: List[List[str]] = []
-    current: List[str] = []
-    current_len = 0
-
-    for line in items:
-        if len(current) >= max_lines or (current_len + len(line) + 1) > max_chars:
-            if current:
-                chunks.append(current)
-                current = []
-                current_len = 0
-        current.append(line)
-        current_len += len(line) + 1
-
-    if current:
-        chunks.append(current)
-
+def chunk_list(lines: List[str], max_lines: int = 30, max_chars: int = 3200) -> List[List[str]]:
+    chunks, cur, cur_len = [], [], 0
+    for line in lines:
+        if len(cur) >= max_lines or (cur_len + len(line) + 1) > max_chars:
+            if cur:
+                chunks.append(cur)
+                cur, cur_len = [], 0
+        cur.append(line)
+        cur_len += len(line) + 1
+    if cur:
+        chunks.append(cur)
     return chunks or [[""]]
 
 
-def make_html_lines(items: List[Tuple[str, str]]) -> List[str]:
-    """ساخت خروجی با تگ tg-emoji (برای وقتی که پریمیوم داریم)"""
-    return [
-        f'• <tg-emoji emoji-id="{eid}">{html.escape(emoji)}</tg-emoji> => [{eid}]'
-        for eid, emoji in items
-    ]
+async def api_call(session: aiohttp.ClientSession, method: str, data: Dict[str, Any] = None) -> Dict[str, Any]:
+    async with session.post(f"{API}/{method}", json=data or {}) as resp:
+        return await resp.json()
 
 
-def make_plain_lines(items: List[Tuple[str, str]]) -> List[str]:
-    """ساخت خروجی ساده بدون نیاز به پریمیوم"""
-    return [f"• {emoji} => [{eid}]" for eid, emoji in items]
+async def send_text(session: aiohttp.ClientSession, chat_id: int, text: str, parse_mode: str = None):
+    payload = {"chat_id": chat_id, "text": text}
+    if parse_mode:
+        payload["parse_mode"] = parse_mode
+    res = await api_call(session, "sendMessage", payload)
+    return res
 
 
-async def send_chunked(
-    message: types.Message,
-    items: List[Tuple[str, str]],
-    title: str = "",
-):
-    """ارسال ایموجی‌ها به صورت بخش‌بندی‌شده؛ در صورت خطای HTML خودکار ساده می‌فرستد"""
-    plain_lines = make_plain_lines(items)
-    html_lines = make_html_lines(items) if USE_TG_EMOJI else plain_lines
+async def send_chunked(session: aiohttp.ClientSession, chat_id: int, items: List[Tuple[str, str]], title: str = ""):
+    plain_lines = [f"• {emoji} => [{eid}]" for eid, emoji in items]
+    plain_chunks = chunk_list(plain_lines)
 
-    chunks_plain = chunk_items(plain_lines)
-    chunks_to_send = chunk_items(html_lines)
-    total = len(chunks_to_send)
-
-    for idx in range(total):
-        part_no = idx + 1
-
-        # ۱. تلاش برای ارسال HTML (اگر USE_TG_EMOJI فعال باشد)
-        if USE_TG_EMOJI:
-            header_html = f"<b>{html.escape(title)}</b>\n" if title else ""
-            header_html += f"<i>Part {part_no}/{total}</i>\n\n"
-            body_html = header_html + "\n".join(chunks_to_send[idx])
-
-            try:
-                await message.answer(body_html, parse_mode=ParseMode.HTML)
-                await asyncio.sleep(0.3)
-                continue
-            except TelegramBadRequest as exc:
-                logger.warning("ارسال HTML ناموفق بود (%s)، حالت ساده ارسال می‌شود", exc)
-            except Exception as exc:
-                logger.exception("خطای غیرمنتظره در ارسال HTML: %s", exc)
-
-        # ۲. ارسال ساده (پیش‌فرض بدون پریمیوم)
-        header_plain = f"{title}\n" if title else ""
-        header_plain += f"Part {part_no}/{total}\n\n"
-        body_plain = header_plain + "\n".join(chunks_plain[idx])
-
-        try:
-            await message.answer(body_plain)
-        except Exception as exc:
-            logger.exception("خطا در ارسال بخش %s: %s", part_no, exc)
-            await message.answer(f"خطا در ارسال بخش {part_no}/{total}: {exc}")
-
-        await asyncio.sleep(0.3)
-
-
-# ---------- هندلرها ----------
-
-@dp.message(CommandStart())
-async def start_handler(message: types.Message):
-    logger.info(">>> /start از کاربر %s", message.from_user.id if message.from_user else None)
-    await message.answer(
-        "سلام! 👋\n\n"
-        "برای گرفتن آیدی عددی ایموجی‌های پریمیوم، یکی از این دو کار را انجام بده:\n\n"
-        "۱) لینک پک ایموجی را بفرست:\n"
-        "https://t.me/addemoji/BloodyHeart_by_emsetbot\n\n"
-        "۲) یا یک پیام حاوی ایموجی پریمیوم را برای من فوروارد/ارسال کن.\n\n"
-        "برای تست اتصال هم می‌توانی /ping بفرستی ✅"
-    )
-
-
-@dp.message(Command("help"))
-async def help_handler(message: types.Message):
-    await start_handler(message)
-
-
-@dp.message(Command("ping"))
-async def ping_handler(message: types.Message):
-    logger.info(">>> /ping دریافت شد")
-    await message.answer("pong ✅ ربات فعال است و پیام‌ها را می‌گیرد.")
-
-
-@dp.message()
-async def handle_all_messages(message: types.Message):
-    logger.info(
-        ">>> پیام جدید | user=%s | text=%r | caption=%r | entities=%d | sticker=%s",
-        message.from_user.id if message.from_user else None,
-        message.text,
-        message.caption,
-        len(message.entities or []),
-        bool(message.sticker),
-    )
-
-    try:
-        # ۱. اگر پیام خودش یک ایموجی/استیکر پریمیوم باشد
-        if message.sticker and getattr(message.sticker, "custom_emoji_id", None):
-            eid = message.sticker.custom_emoji_id
-            fallback = message.sticker.emoji or "✨"
-            await send_chunked(message, [(eid, fallback)], title="ایموجی پریمیوم:")
-            return
-
-        # ۲. بررسی لینک پک در متن یا کپشن
-        source_text = message.text or message.caption or ""
-        match = PACK_LINK_RE.search(source_text)
-        if match:
-            pack_name = match.group(1)
-            await process_pack(message, pack_name)
-            return
-
-        # ۳. بررسی ایموجی‌های پریمیوم داخل متن پیام یا کپشن
-        entities = message.entities or message.caption_entities or []
-        custom_entities = [
-            e for e in entities
-            if e.type == MessageEntityType.CUSTOM_EMOJI or str(e.type) == "custom_emoji"
+    if USE_TG_EMOJI:
+        html_lines = [
+            f'• <tg-emoji emoji-id="{eid}">{html.escape(emoji)}</tg-emoji> => [{eid}]'
+            for eid, emoji in items
         ]
+        html_chunks = chunk_list(html_lines)
+    else:
+        html_chunks = None
 
-        if custom_entities and (message.text or message.caption):
-            base_text = message.text or message.caption
-            items: List[Tuple[str, str]] = []
-            for ent in custom_entities:
-                eid = getattr(ent, "custom_emoji_id", None)
-                if eid:
-                    fallback = utf16_slice(base_text, ent.offset, ent.length)
-                    items.append((eid, fallback))
+    total = len(plain_chunks)
 
-            if items:
-                await send_chunked(message, items, title="ایموجی‌های پریمیوم:")
-                return
+    for i in range(total):
+        part = i + 1
+        sent = False
 
-        await message.answer(
-            "❌ ایموجی پریمیوم یا لینک معتبر t.me/addemoji/... پیدا نشد.\n"
-            "لطفاً لینک یک پک ایموجی را بفرست یا یک ایموجی پریمیوم ارسال کن."
-        )
+        if html_chunks is not None:
+            header_h = (f"<b>{html.escape(title)}</b>\n" if title else "") + f"<i>Part {part}/{total}</i>\n\n"
+            res = await send_text(session, chat_id, header_h + "\n".join(html_chunks[i]), "HTML")
+            if res.get("ok"):
+                sent = True
 
-    except Exception as exc:
-        logger.exception("خطای هندلر: %s", exc)
-        await message.answer(f"⚠️ خطای داخلی ربات:\n{exc}")
+        if not sent:
+            header_p = (f"{title}\n" if title else "") + f"Part {part}/{total}\n\n"
+            await send_text(session, chat_id, header_p + "\n".join(plain_chunks[i]))
+
+        await asyncio.sleep(0.25)
+
+    gc.collect()
 
 
-async def process_pack(message: types.Message, pack_name: str):
-    # لینک‌های دعوت خصوصی (+...) با API ربات قابل خواندن نیستند
+async def process_pack(session: aiohttp.ClientSession, chat_id: int, pack_name: str):
     if pack_name.startswith("+") or "%2b" in pack_name.lower():
-        await message.answer(
-            "⚠️ لینک‌های خصوصی (+...) را نمی‌توان با API ربات خواند.\n"
-            "لطفاً لینک عمومی پک (بدون +) را بفرست یا یک ایموجی از آن را ارسال کن."
-        )
+        await send_text(session, chat_id, "⚠️ لینک‌های خصوصی (+...) قابل خواندن نیستند.")
         return
 
-    logger.info(">>> تلاش برای دریافت پک: %s", pack_name)
-
-    try:
-        sticker_set = await bot.get_sticker_set(name=pack_name)
-    except Exception as exc:
-        logger.exception("خطا در get_sticker_set برای %s", pack_name)
-        await message.answer(
-            f"❌ خطا در دریافت پک «{pack_name}»:\n{exc}\n\n"
-            "مطمئن شو لینک عمومی و درست است."
-        )
+    res = await api_call(session, "getStickerSet", {"name": pack_name})
+    if not res.get("ok"):
+        await send_text(session, chat_id, f"❌ خطا در دریافت پک:\n{res.get('description')}")
         return
 
-    # بررسی نوع پک
-    stype = getattr(sticker_set, "sticker_type", None)
-    stype_val = getattr(stype, "value", stype)
-    if "custom_emoji" not in str(stype_val):
-        await message.answer("⚠️ این پک مربوط به ایموجی پریمیوم (custom_emoji) نیست.")
+    result = res.get("result", {})
+    if result.get("sticker_type") != "custom_emoji":
+        await send_text(session, chat_id, "⚠️ این پک ایموجی پریمیوم نیست.")
         return
 
     items: List[Tuple[str, str]] = []
-    for st in sticker_set.stickers:
-        eid = getattr(st, "custom_emoji_id", None)
+    for st in result.get("stickers", []):
+        eid = st.get("custom_emoji_id")
         if eid:
-            fallback = getattr(st, "emoji", None) or "✨"
-            items.append((eid, fallback))
+            items.append((eid, st.get("emoji") or "✨"))
+
+    title = f"پک: {result.get('title')} (@{result.get('name')})"
+    del res, result
+    gc.collect()
 
     if not items:
-        await message.answer("هیچ ایموجی پریمیومی در این پک پیدا نشد.")
+        await send_text(session, chat_id, "ایموجی پریمیومی پیدا نشد.")
         return
 
-    title = f"پک: {sticker_set.title} (@{sticker_set.name})"
-    await send_chunked(message, items, title=title)
+    await send_chunked(session, chat_id, items, title)
+    del items
+    gc.collect()
 
 
-# ---------- اجرای اصلی ----------
+async def handle_update(session: aiohttp.ClientSession, update: Dict[str, Any]):
+    msg = update.get("message")
+    if not msg:
+        return
+    chat_id = msg["chat"]["id"]
+    text = msg.get("text") or msg.get("caption") or ""
+
+    # /start /help /ping
+    if text.startswith("/start") or text.startswith("/help"):
+        await send_text(
+            session, chat_id,
+            "سلام! 👋\n\n"
+            "لینک پک ایموجی پریمیوم را بفرست:\n"
+            "https://t.me/addemoji/BloodyHeart_by_emsetbot\n\n"
+            "یا پیام/ایموجی پریمیوم بفرست.\nتست اتصال: /ping"
+        )
+        return
+    if text.startswith("/ping"):
+        await send_text(session, chat_id, "pong ✅ ربات فعال است.")
+        return
+
+    # ایموجی پریمیوم به صورت sticker
+    sticker = msg.get("sticker")
+    if sticker and sticker.get("custom_emoji_id"):
+        await send_chunked(session, chat_id, [(sticker["custom_emoji_id"], sticker.get("emoji") or "✨")], "ایموجی پریمیوم:")
+        return
+
+    # لینک پک
+    m = PACK_LINK_RE.search(text)
+    if m:
+        await process_pack(session, chat_id, m.group(1))
+        return
+
+    # ایموجی پریمیوم داخل متن
+    entities = msg.get("entities") or msg.get("caption_entities") or []
+    custom_entities = [e for e in entities if e.get("type") == "custom_emoji"]
+    if custom_entities and text:
+        items = []
+        for e in custom_entities:
+            eid = e.get("custom_emoji_id")
+            if eid:
+                items.append((eid, utf16_slice(text, e.get("offset", 0), e.get("length", 0))))
+        if items:
+            await send_chunked(session, chat_id, items, "ایموجی‌های پریمیوم:")
+            del items
+            gc.collect()
+            return
+
+    await send_text(session, chat_id, "❌ ایموجی پریمیوم یا لینک معتبر t.me/addemoji/... پیدا نشد.")
+
 
 async def main():
-    logger.info("=== BOT STARTING ===")
-    logger.info("Bot Token loaded: %s...%s", TOKEN[:6], TOKEN[-4:])
-    logger.info("USE_TG_EMOJI = %s", USE_TG_EMOJI)
+    offset = 0
+    timeout = aiohttp.ClientTimeout(total=40)
+    async with aiohttp.ClientSession(timeout=timeout) as session:
+        try:
+            await api_call(session, "deleteWebhook", {"drop_pending_updates": True})
+        except Exception:
+            pass
 
-    # حذف وبهوک قبلی برای جلوگیری از تداخل
-    try:
-        await bot.delete_webhook(drop_pending_updates=True)
-        logger.info("Webhook با موفقیت حذف شد.")
-    except Exception as exc:
-        logger.warning("هشدار در حذف وبهوک: %s", exc)
-
-    # بررسی اطلاعات ربات
-    try:
-        me = await bot.get_me()
-        logger.info("Logged in as @%s (id=%s)", me.username, me.id)
-    except Exception as exc:
-        logger.exception("خطا در get_me: %s", exc)
-        raise
-
-    await dp.start_polling(bot)
+        while True:
+            try:
+                res = await api_call(session, "getUpdates", {
+                    "offset": offset,
+                    "timeout": 25,
+                    "limit": 20,
+                    "allowed_updates": ["message"],
+                })
+                if res.get("ok"):
+                    for upd in res.get("result", []):
+                        offset = upd["update_id"] + 1
+                        try:
+                            await handle_update(session, upd)
+                        except Exception as exc:
+                            logging.warning("Update error: %s", exc)
+                        finally:
+                            del upd
+                    gc.collect()
+                else:
+                    await asyncio.sleep(3)
+            except Exception as exc:
+                logging.warning("Polling error: %s", exc)
+                await asyncio.sleep(3)
 
 
 if __name__ == "__main__":
